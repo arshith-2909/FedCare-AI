@@ -6,7 +6,7 @@ from datetime import datetime
 
 class ServerCreate(BaseModel):
     name: str
-    disease_type: str
+    disease_type: str = "General Disease Prediction"
     description: Optional[str] = None
     input_type: str = "tabular"
     model_type: str = "xgboost"

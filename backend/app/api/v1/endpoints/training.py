@@ -238,8 +238,8 @@ async def _run_local_training_task(
 @router.post("/federated/{server_id}")
 async def start_federated_training(
     server_id: int,
-    data: TrainingRequest,
     background_tasks: BackgroundTasks,
+    data: Optional[TrainingRequest] = None,
     x_user_role: Optional[str] = Header(None),
     db: AsyncSession = Depends(get_db),
 ):
@@ -270,6 +270,7 @@ async def start_federated_training(
         raise HTTPException(status_code=400, detail="No approved hospitals in this server")
 
     hospital_data = []
+    server_target_norm = (server.target_column or "").strip().lower()
     for m in members:
         ds_res = await db.execute(
             select(Dataset).where(
@@ -279,23 +280,35 @@ async def start_federated_training(
         )
         datasets = ds_res.scalars().all()
         if datasets:
+            compatible = [
+                ds for ds in datasets
+                if (ds.target_column or "").strip().lower() == server_target_norm
+            ]
+            if not compatible:
+                continue
+
+            selected_ds = compatible[0]
             hosp_res = await db.execute(select(Hospital).where(Hospital.id == m.hospital_id))
             hosp = hosp_res.scalar_one_or_none()
             hospital_data.append({
                 "hospital_id": m.hospital_id,
                 "hospital_name": hosp.name if hosp else f"Hospital {m.hospital_id}",
-                "file_path": datasets[0].file_path,
-                "target_column": server.target_column,
-                "n_samples": datasets[0].row_count or 0,
+                "file_path": selected_ds.file_path,
+                "target_column": selected_ds.target_column or server.target_column,
+                "n_samples": selected_ds.row_count or 0,
             })
 
     if not hospital_data:
         raise HTTPException(
             status_code=400,
-            detail="No hospitals have datasets uploaded. Please upload datasets first.",
+            detail=(
+                "No compatible datasets found for federated training. "
+                f"Server target column is '{server.target_column}'. "
+                "Please upload datasets with the same target column or create a separate server."
+            ),
         )
 
-    num_rounds = data.num_rounds or server.num_rounds or 3
+    num_rounds = (data.num_rounds if data else None) or server.num_rounds or 3
 
     # Mark training started
     server.status = ServerStatus.TRAINING
@@ -446,6 +459,9 @@ async def train_full_model(
 
 
 async def _start_combined_training(data, background_tasks, db, federated: bool):
+    if not data.server_id:
+        raise HTTPException(status_code=400, detail="server_id is required")
+
     srv_res = await db.execute(select(DiseaseServer).where(DiseaseServer.id == data.server_id))
     server = srv_res.scalar_one_or_none()
     if not server:
@@ -458,13 +474,32 @@ async def _start_combined_training(data, background_tasks, db, federated: bool):
     if not datasets:
         raise HTTPException(status_code=400, detail="No datasets uploaded for this server")
 
+    server_target_norm = (server.target_column or "").strip().lower()
+    compatible_datasets = [
+        ds for ds in datasets
+        if (ds.target_column or "").strip().lower() == server_target_norm
+    ]
+
+    if not compatible_datasets:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "No compatible datasets available for training. "
+                f"Server target column is '{server.target_column}'. "
+                "Please re-upload dataset(s) with the same target column."
+            ),
+        )
+
     server.status = ServerStatus.TRAINING
     await db.execute(delete(TrainingLog).where(TrainingLog.server_id == data.server_id))
     await db.commit()
 
     _STREAM_LOGS[data.server_id] = []
 
-    dataset_paths = [(ds.file_path, server.target_column) for ds in datasets]
+    dataset_paths = [
+        (ds.file_path, ds.target_column or server.target_column)
+        for ds in compatible_datasets
+    ]
     num_rounds = data.num_rounds or 200
 
     background_tasks.add_task(
@@ -478,7 +513,10 @@ async def _start_combined_training(data, background_tasks, db, federated: bool):
     return {
         "status": "training_started",
         "server_id": data.server_id,
-        "message": f"Combined XGBoost training started on {len(datasets)} dataset(s)",
+        "message": (
+            f"Combined XGBoost training started on {len(compatible_datasets)} "
+            f"compatible dataset(s) out of {len(datasets)} total"
+        ),
     }
 
 

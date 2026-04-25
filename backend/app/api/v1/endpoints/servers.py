@@ -278,6 +278,12 @@ async def get_server_members(
 @router.post("/join", response_model=ServerMemberResponse)
 async def join_server(data: MemberJoin, db: AsyncSession = Depends(get_db)):
     """Request to join a disease server."""
+    # Ensure server exists
+    s_result = await db.execute(select(DiseaseServer).where(DiseaseServer.id == data.server_id))
+    server = s_result.scalar_one_or_none()
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
     # 1. Validate and update hospital name
     if not data.hospital_name or not data.hospital_name.strip():
         raise HTTPException(status_code=400, detail="Hospital name is required")
@@ -326,6 +332,24 @@ async def join_server(data: MemberJoin, db: AsyncSession = Depends(get_db)):
         status=member.status.value,
         last_accuracy=0.0,
         created_at=member.created_at
+    )
+
+
+@router.post("/{server_id}/join", response_model=ServerMemberResponse)
+async def join_server_by_path(
+    server_id: int,
+    hospital_id: int,
+    hospital_name: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Alias endpoint for joining server via path contract: POST /servers/{id}/join."""
+    return await join_server(
+        data=MemberJoin(
+            server_id=server_id,
+            hospital_id=hospital_id,
+            hospital_name=hospital_name,
+        ),
+        db=db,
     )
 
 

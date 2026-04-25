@@ -119,6 +119,24 @@ def save_local_model(model: XGBClassifier, server_id: int, hospital_id: int) -> 
     return path
 
 
+def set_model_feature_columns(model: XGBClassifier, feature_columns: List[str]) -> None:
+    """Persist feature column order on model object for reliable inference."""
+    setattr(model, "fedcare_feature_columns", list(feature_columns))
+
+
+def get_model_feature_columns(model: XGBClassifier) -> List[str]:
+    """Return persisted feature order from model, with compatibility fallbacks."""
+    cols = getattr(model, "fedcare_feature_columns", None)
+    if cols:
+        return list(cols)
+
+    # Fallback: if model was trained on DataFrame, this may be available.
+    names_in = getattr(model, "feature_names_in_", None)
+    if names_in is not None:
+        return [str(c) for c in names_in]
+    return []
+
+
 def load_local_model(server_id: int, hospital_id: int) -> Optional[XGBClassifier]:
     path = _local_model_path(server_id, hospital_id)
     if not os.path.exists(path):
@@ -192,10 +210,10 @@ def train_local_model(
 
     log(f"Dataset loaded: {len(df)} rows, {len(features)} features")
 
-    if len(df) < 20:
+    if len(df) < 3:
         raise ValueError(
             f"Too few samples ({len(df)}) in hospital {hospital_id} dataset. "
-            "Need at least 20 rows for local training."
+            "Need at least 3 rows for local training."
         )
 
     X = df[features].values
@@ -203,6 +221,17 @@ def train_local_model(
 
     # Stratified split when possible
     unique, counts = np.unique(y, return_counts=True)
+    if len(unique) < 2:
+        raise ValueError(
+            "Local training requires at least 2 target classes in the uploaded dataset. "
+            f"Found only class: {unique.tolist()}"
+        )
+
+    if len(df) < 20:
+        log(
+            f"Small dataset warning: training with {len(df)} rows may produce unstable metrics."
+        )
+
     can_stratify = len(unique) > 1 and counts.min() >= 2
     try:
         if can_stratify:
@@ -244,12 +273,41 @@ def train_local_model(
     log(f"Accuracy: {metrics['accuracy']:.4f} | F1: {metrics['f1']:.4f}")
 
     # Attach feature names to model for later use
-    model.feature_names_in_ = np.array(features)
+    set_model_feature_columns(model, features)
 
     # Save
     path = save_local_model(model, server_id, hospital_id)
     log(f"Model saved → {path}")
 
+    return model, metrics
+
+
+def train_model(
+    file_path: str,
+    target_column: str,
+    server_id: int,
+    hospital_id: Optional[int] = None,
+    log_callback=None,
+) -> Tuple[XGBClassifier, Dict]:
+    """
+    Public training contract used by API/services.
+    - If hospital_id is provided: train and persist a hospital local model.
+    - Otherwise: train and persist a global model from a single dataset.
+    """
+    if hospital_id is not None:
+        return train_local_model(
+            file_path=file_path,
+            target_column=target_column,
+            hospital_id=hospital_id,
+            server_id=server_id,
+            log_callback=log_callback,
+        )
+
+    model, metrics, _ = train_combined_model(
+        datasets=[(file_path, target_column)],
+        server_id=server_id,
+        log_callback=log_callback,
+    )
     return model, metrics
 
 
@@ -284,7 +342,7 @@ def train_combined_model(
     log(f"Features ({len(features)}): {features}")
     log(f"Target: {target}")
 
-    MIN_ROWS = 50
+    MIN_ROWS = 3
     if len(combined) < MIN_ROWS:
         raise ValueError(
             f"Insufficient data: {len(combined)} rows across all hospitals. "
@@ -295,6 +353,17 @@ def train_combined_model(
     y = combined[target].values
 
     unique, counts = np.unique(y, return_counts=True)
+    if len(unique) < 2:
+        raise ValueError(
+            "Combined training requires at least 2 target classes across uploaded datasets. "
+            f"Found only class: {unique.tolist()}"
+        )
+
+    if len(combined) < 50:
+        log(
+            f"Small combined dataset warning: training with {len(combined)} rows may reduce generalization."
+        )
+
     can_stratify = len(unique) > 1 and counts.min() >= 2
 
     try:
@@ -338,7 +407,7 @@ def train_combined_model(
     log(f"Accuracy={metrics['accuracy']:.4f} | F1={metrics['f1']:.4f} | AUC={metrics.get('auc', 0):.4f}")
     log("Classification Report:\n" + metrics["report"])
 
-    model.feature_names_in_ = np.array(features)
+    set_model_feature_columns(model, features)
     save_global_model(model, server_id)
     log(f"Global model saved → {_global_model_path(server_id)}")
 
@@ -420,6 +489,18 @@ def predict_single(
         "probability_positive": prob_pos,
         "probability_negative": prob_neg,
     }
+
+
+def predict(
+    server_id: int,
+    features: Dict[str, float],
+    feature_columns: List[str],
+) -> Dict:
+    """Public prediction contract required by API layer."""
+    model = load_global_model(server_id)
+    if model is None:
+        raise ValueError("No trained global model found for this server")
+    return predict_single(model, features, feature_columns)
 
 
 def is_model_degenerate(model: XGBClassifier, feature_columns: List[str]) -> bool:

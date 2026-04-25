@@ -16,7 +16,8 @@ export default function Explainability() {
   const [predictions, setPredictions] = useState([])
   const [selectedExplanation, setSelectedExplanation] = useState(null)
   const [loading, setLoading] = useState(true)
-  const { addToast } = useApp()
+  const { addToast, userRole } = useApp()
+  const isAdmin = userRole?.toUpperCase() === 'ADMIN'
 
   useEffect(() => {
     loadServers()

@@ -1,26 +1,23 @@
-import asyncio
-from app.db.session import AsyncSessionLocal
-from sqlalchemy import select
-from app.models.user import User
-from app.core.security import verify_password
+from datetime import timedelta
 
-async def test():
-    email = "aj@gmail.com"
-    password = "123456"
-    
-    async with AsyncSessionLocal() as session:
-        result = await session.execute(select(User).where(User.email == email))
-        user = result.scalar_one_or_none()
-        
-        if not user:
-            print(f"User {email} not found!")
-            # Check all users
-            r = await session.execute(select(User.email))
-            print(f"All users: {[u[0] for u in r.fetchall()]}")
-            return
-            
-        is_valid = verify_password(password, user.password_hash)
-        print(f"User {email} found. Password valid: {is_valid}")
+from jose import jwt
 
-if __name__ == "__main__":
-    asyncio.run(test())
+from app.core import settings
+from app.core.security import create_access_token, get_password_hash, verify_password
+
+
+def test_password_hash_and_verify_roundtrip():
+    password = "S3cureP@ssw0rd"
+    hashed = get_password_hash(password)
+
+    assert hashed != password
+    assert verify_password(password, hashed) is True
+    assert verify_password("wrong-password", hashed) is False
+
+
+def test_create_access_token_contains_subject():
+    token = create_access_token("hospital-1", expires_delta=timedelta(minutes=5))
+    payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+
+    assert payload["sub"] == "hospital-1"
+    assert "exp" in payload

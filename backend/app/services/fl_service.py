@@ -14,7 +14,7 @@ from app.services.ai_service import (
     load_dataframe, detect_schema, evaluate,
     load_local_model, save_local_model,
     save_global_model, load_global_model,
-    train_local_model,
+    train_local_model, set_model_feature_columns,
 )
 
 
@@ -96,6 +96,12 @@ def aggregate_fedavg(
         if feature_cols is None:
             feature_cols = f_cols
             target_col = t_col
+        else:
+            # Keep global schema stable and align incoming hospital data to it.
+            missing_cols = [c for c in feature_cols if c not in df.columns]
+            for mc in missing_cols:
+                df[mc] = 0.0
+            df = df[[*feature_cols, target_col]]
 
         local_models.append(model)
         weights.append(float(len(df)))
@@ -131,14 +137,18 @@ def aggregate_fedavg(
 
     # ── Step 4: Train global model on soft labels ──────────────────────────
     try:
-        X_tr, X_val, y_tr_soft, y_val_hard = train_test_split(
-            X_all, y_all, test_size=0.2, random_state=42, stratify=y_all
+        X_tr, X_val, y_tr_hard, y_val_hard, soft_tr, soft_val = train_test_split(
+            X_all,
+            y_all,
+            soft_preds,
+            test_size=0.2,
+            random_state=42,
+            stratify=y_all,
         )
-        soft_tr = soft_preds[:len(X_tr)]
     except Exception:
         X_tr, X_val = X_all, X_all
-        y_tr_soft = soft_preds
-        y_val_hard = y_all
+        y_tr_hard, y_val_hard = y_all, y_all
+        soft_tr, soft_val = soft_preds, soft_preds
 
     log("Training global model on aggregated soft labels...")
 
@@ -159,12 +169,12 @@ def aggregate_fedavg(
     # Train with hard labels on the full combined set for best accuracy
     X_tr_df = pd.DataFrame(X_tr, columns=feature_cols)
 
-    # For hard labels from soft: threshold at 0.5
-    y_tr_hard = (y_tr_soft >= 0.5).astype(int)
+    # For hard labels from soft: threshold at 0.5 (FedAvg approximation for tree models)
+    y_tr_distilled = (soft_tr >= 0.5).astype(int)
 
     X_val_df = pd.DataFrame(X_val, columns=feature_cols)
     global_model.fit(
-        X_tr_df, y_tr_hard,
+        X_tr_df, y_tr_distilled,
         eval_set=[(X_val_df, y_val_hard)],
         verbose=False,
     )
@@ -177,7 +187,7 @@ def aggregate_fedavg(
     log("Classification Report:\n" + metrics["report"])
 
     # Attach feature names
-    global_model.feature_names_in_ = np.array(feature_cols)
+    set_model_feature_columns(global_model, feature_cols)
 
     # Save
     save_global_model(global_model, server_id)

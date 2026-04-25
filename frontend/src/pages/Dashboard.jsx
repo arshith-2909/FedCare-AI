@@ -43,15 +43,24 @@ export default function Dashboard() {
       const [srvRes, statsRes] = await Promise.all([serversTask, statsTask])
 
       console.log('✅ Dashboard: Core data loaded:', { servers: srvRes.data?.length, stats: !!statsRes.data })
-      setServers(srvRes.data || [])
+      const loadedServers = srvRes.data || []
+      setServers(loadedServers)
       setStats(statsRes.data)
 
-      // Try loading training status separately
-      try {
-        const trainRes = await getTrainingStatus(1)
-        setTraining(trainRes.data)
-      } catch (e) {
-        console.warn('ℹ️ Dashboard: No training data found for server 1')
+      // Load training status only when caller is authorized to avoid noisy 403s.
+      const serverForTraining = loadedServers.find(s => s.id === 1) || loadedServers[0]
+      const canReadTraining = !!(
+        isAdmin ||
+        (serverForTraining?.is_member && serverForTraining?.member_status === 'APPROVED')
+      )
+
+      if (canReadTraining && serverForTraining?.id) {
+        try {
+          const trainRes = await getTrainingStatus(serverForTraining.id)
+          setTraining(trainRes.data)
+        } catch (e) {
+          console.warn('ℹ️ Dashboard: No accessible training data yet')
+        }
       }
     } catch (e) {
       console.error('💥 Dashboard: Critical load error:', e)

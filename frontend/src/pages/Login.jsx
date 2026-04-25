@@ -51,7 +51,10 @@ export default function Login() {
       }
       if (mode === 'login') navigate('/')
     } catch (err) {
-      const msg = err.response?.data?.detail || 'Authentication failed'
+      const msg = err.response?.data?.detail ||
+        (err.request
+          ? 'Cannot reach authentication service. Please ensure backend is running on http://127.0.0.1:8001'
+          : 'Authentication failed')
       addToast(msg, 'error')
     } finally {
       setLoading(false)

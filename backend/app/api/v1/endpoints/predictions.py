@@ -7,6 +7,7 @@ import json
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,13 +15,18 @@ from app.db import get_db
 from app.models import DiseaseServer, Prediction
 from app.schemas.prediction import PredictionInput, PredictionResponse, ExplanationResponse
 from app.services.ai_service import (
-    load_global_model, predict_single, is_model_degenerate,
+    load_global_model, predict_single, is_model_degenerate, get_model_feature_columns,
 )
 from app.services.xai_service import (
     generate_shap_explanation, generate_global_feature_importance,
 )
 
 router = APIRouter(prefix="/predictions", tags=["Predictions"])
+compat_router = APIRouter(tags=["Predictions"])
+
+
+class PathPredictionInput(BaseModel):
+    features: dict[str, float] = Field(..., description="Input feature map")
 
 
 @router.post("/predict", response_model=PredictionResponse)
@@ -57,9 +63,9 @@ async def make_prediction(
         except Exception:
             feature_columns = []
 
-    # Use model's stored feature names if available
-    if hasattr(model, "feature_names_in_") and model.feature_names_in_ is not None:
-        feature_columns = list(model.feature_names_in_)
+    model_feature_columns = get_model_feature_columns(model)
+    if model_feature_columns:
+        feature_columns = model_feature_columns
 
     if not feature_columns:
         raise HTTPException(
@@ -183,8 +189,10 @@ async def explain_prediction(
             pass
 
     model = load_global_model(prediction.server_id)
-    if model and hasattr(model, "feature_names_in_") and model.feature_names_in_ is not None:
-        feature_columns = list(model.feature_names_in_)
+    if model:
+        model_feature_columns = get_model_feature_columns(model)
+        if model_feature_columns:
+            feature_columns = model_feature_columns
 
     input_data = json.loads(prediction.input_data or "{}")
     explanation = generate_shap_explanation(prediction.server_id, input_data, feature_columns)
@@ -221,10 +229,69 @@ async def get_feature_importance(
         pass
 
     model = load_global_model(server_id)
-    if model and hasattr(model, "feature_names_in_") and model.feature_names_in_ is not None:
-        feature_columns = list(model.feature_names_in_)
+    if model:
+        model_feature_columns = get_model_feature_columns(model)
+        if model_feature_columns:
+            feature_columns = model_feature_columns
 
     result = generate_global_feature_importance(server_id, feature_columns)
     if "error" in result:
         raise HTTPException(status_code=400, detail=result["error"])
     return result
+
+
+@compat_router.post("/prediction/{server_id}")
+async def predict_by_server_path(
+    server_id: int,
+    payload: PathPredictionInput,
+    db: AsyncSession = Depends(get_db),
+):
+    """Compatibility endpoint: POST /prediction/{server_id}."""
+    return await make_prediction(
+        data=PredictionInput(server_id=server_id, features=payload.features),
+        db=db,
+    )
+
+
+@compat_router.post("/explain/{server_id}")
+async def explain_by_server_path(
+    server_id: int,
+    payload: PathPredictionInput,
+    db: AsyncSession = Depends(get_db),
+):
+    """Compatibility endpoint: POST /explain/{server_id}."""
+    srv_res = await db.execute(select(DiseaseServer).where(DiseaseServer.id == server_id))
+    server = srv_res.scalar_one_or_none()
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    model = load_global_model(server_id)
+    if model is None:
+        raise HTTPException(status_code=400, detail="No trained global model found for this server")
+
+    feature_columns = []
+    if server.feature_columns:
+        try:
+            feature_columns = json.loads(server.feature_columns)
+        except Exception:
+            feature_columns = []
+
+    model_feature_columns = get_model_feature_columns(model)
+    if model_feature_columns:
+        feature_columns = model_feature_columns
+
+    if not feature_columns:
+        raise HTTPException(status_code=400, detail="No feature columns configured for this server")
+
+    features = {col: float(payload.features.get(col, 0.0)) for col in feature_columns}
+    explanation = generate_shap_explanation(server_id, features, feature_columns)
+    if "error" in explanation:
+        raise HTTPException(status_code=500, detail=explanation["error"])
+
+    return {
+        "server_id": server_id,
+        "shap_values": explanation.get("shap_values", {}),
+        "feature_importance": explanation.get("feature_importance", []),
+        "base_value": explanation.get("base_value", 0.0),
+        "plot_base64": explanation.get("plot_base64"),
+    }

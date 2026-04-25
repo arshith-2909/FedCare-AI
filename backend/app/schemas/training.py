@@ -5,7 +5,7 @@ from datetime import datetime
 
 
 class TrainingRequest(BaseModel):
-    server_id: int
+    server_id: Optional[int] = None
     num_rounds: Optional[int] = 5
     local_epochs: Optional[int] = 10
 

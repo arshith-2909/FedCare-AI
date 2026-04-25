@@ -7,11 +7,11 @@ import io
 import base64
 import numpy as np
 import pandas as pd
-import shap
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from typing import Dict, List, Optional
+from xgboost import DMatrix
 
 from app.services.ai_service import load_global_model, load_model
 
@@ -39,6 +39,9 @@ def generate_shap_explanation(
     input_df = pd.DataFrame(input_vec, columns=feature_columns)
 
     try:
+        # Lazy import to avoid crashing API startup when SHAP has environment incompatibilities.
+        import shap
+
         explainer = shap.TreeExplainer(model)
         shap_vals = explainer.shap_values(input_df)
 
@@ -86,8 +89,21 @@ def generate_shap_explanation(
         }
 
     except Exception as e:
-        print(f"[xai] SHAP error: {e}")
-        return {"error": str(e)}
+        print(f"[xai] SHAP error (falling back to XGBoost contribs): {e}")
+        return _generate_xgb_contrib_explanation(model, input_df, input_features, feature_columns)
+
+
+def generate_shap(
+    server_id: int,
+    input_features: Dict[str, float],
+    feature_columns: List[str],
+) -> Dict:
+    """Public SHAP contract required by API layer."""
+    return generate_shap_explanation(
+        server_id=server_id,
+        input_features=input_features,
+        feature_columns=feature_columns,
+    )
 
 
 # ─── Global Feature Importance ────────────────────────────────────────────────
@@ -229,3 +245,49 @@ def _generate_importance_chart(feature_list: List[Dict]) -> Optional[str]:
     except Exception as e:
         print(f"[xai] Importance chart error: {e}")
         return None
+
+
+def _generate_xgb_contrib_explanation(
+    model,
+    input_df: pd.DataFrame,
+    input_features: Dict[str, float],
+    feature_columns: List[str],
+) -> Dict:
+    """
+    Fallback explanation using native XGBoost contribution values.
+    This is real per-feature contribution data from the trained booster.
+    """
+    try:
+        booster = model.get_booster()
+        contribs = booster.predict(DMatrix(input_df), pred_contribs=True)
+        contrib_row = contribs[0]
+
+        # Last value is model bias/base value.
+        vals = contrib_row[:-1]
+        base_val = float(contrib_row[-1])
+
+        shap_dict = {col: float(vals[i]) for i, col in enumerate(feature_columns)}
+        importance_list = sorted(
+            [
+                {
+                    "feature": col,
+                    "shap_value": float(vals[i]),
+                    "abs_shap_value": float(abs(vals[i])),
+                    "input_value": float(input_features.get(col, 0.0)),
+                }
+                for i, col in enumerate(feature_columns)
+            ],
+            key=lambda x: x["abs_shap_value"],
+            reverse=True,
+        )
+
+        plot_b64 = _generate_shap_waterfall(vals, feature_columns, input_features)
+        return {
+            "shap_values": shap_dict,
+            "feature_importance": importance_list,
+            "base_value": base_val,
+            "plot_base64": plot_b64,
+            "method": "xgboost_pred_contribs_fallback",
+        }
+    except Exception as e:
+        return {"error": str(e)}

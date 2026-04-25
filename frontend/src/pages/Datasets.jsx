@@ -161,18 +161,24 @@ export default function Datasets() {
     addToast('Uploading ' + file.name + ' to network...', 'info')
     try {
       await uploadDataset(selectedServer.id, file)
-      addToast('Data uploaded successfully! Initializing Federated Learning...', 'success')
+      addToast('Data uploaded successfully!', 'success')
 
       await loadData(selectedServer.id) // Refresh list with real data
 
-      // Trigger Actual Backend Training
-      await startTraining({ server_id: selectedServer.id, num_rounds: 5, local_epochs: 5 })
-      setSimulationActive(true)
-      setSimStatus('Training Started')
-      setSimRound(0)
-      setSimLogs([])
+      // Trigger Actual Backend Training (best-effort; do not mark upload as failed)
+      try {
+        await startTraining({ server_id: selectedServer.id, num_rounds: 5, local_epochs: 5 })
+        setSimulationActive(true)
+        setSimStatus('Training Started')
+        setSimRound(0)
+        setSimLogs([])
+        addToast('Federated training initialized.', 'info')
+      } catch (trainErr) {
+        const trainMsg = trainErr.response?.data?.detail || 'Training initialization failed'
+        addToast(trainMsg, 'warning')
+      }
     } catch (err) {
-      addToast(err.response?.data?.detail || 'Training initialization failed', 'error')
+      addToast(err.response?.data?.detail || 'Upload failed', 'error')
     } finally {
       setUploading(false)
       e.target.value = ''

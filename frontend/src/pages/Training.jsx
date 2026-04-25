@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Line } from 'react-chartjs-2'
-import { startTraining, getTrainingStatus } from '../api'
+import { startFederatedTraining, getTrainingStatus, getServers } from '../api'
 import { useApp } from '../contexts/AppContext'
 import { 
   HiOutlineLightningBolt, HiOutlineAdjustments, HiOutlineShieldCheck,
@@ -24,13 +24,30 @@ export default function Training() {
   async function loadStatus() {
     try {
       setAccessDenied(false)
+      if (!isAdmin) {
+        const srvRes = await getServers()
+        const servers = srvRes.data || []
+        const targetServer = servers.find(s => s.id === 1) || servers[0]
+        const approvedMember = !!(
+          targetServer?.is_member && targetServer?.member_status === 'APPROVED'
+        )
+
+        if (!approvedMember) {
+          setAccessDenied(true)
+          setTraining(null)
+          return null
+        }
+      }
+
       const res = await getTrainingStatus(1)
       setTraining(res.data)
+      return res.data
     } catch (e) {
       if (e.response?.status === 403) {
         setAccessDenied(true)
       }
       /* no training data yet or access denied handled by state */
+      return null
     }
     finally { setLoading(false) }
   }
@@ -40,21 +57,31 @@ export default function Training() {
     setResult(null)
     addToast('Starting federated training...', 'info')
     try {
-      const res = await startTraining({
-        server_id: 1,
+      const res = await startFederatedTraining(1, {
         num_rounds: numRounds,
         local_epochs: localEpochs,
       })
       setResult(res.data)
-      addToast(`Training complete! Accuracy: ${(res.data.final_accuracy * 100).toFixed(2)}%`, 'success')
-      // Reload status
+      addToast(`Training started: ${res.data.participating_hospitals} hospitals`, 'success')
       await loadStatus()
     } catch (e) {
       addToast(`Training failed: ${e.response?.data?.detail || e.message}`, 'error')
-    } finally {
       setIsTraining(false)
     }
   }
+
+  useEffect(() => {
+    if (!isTraining || accessDenied) return
+    const timer = setInterval(async () => {
+      const statusData = await loadStatus()
+      const status = statusData?.status
+      if (status === 'COMPLETED' || status === 'ACTIVE' || status === 'INACTIVE') {
+        setIsTraining(false)
+      }
+    }, 5000)
+
+    return () => clearInterval(timer)
+  }, [isTraining, accessDenied])
 
   const globalLogs = training?.logs?.filter(l => l.log_type === 'global') || []
   const localLogs = training?.logs?.filter(l => l.log_type === 'local') || []
@@ -134,7 +161,7 @@ export default function Training() {
             You must join the disease server and receive administrator approval to view this data.
           </p>
           <div style={{ display: 'flex', gap: '16px', justifyContent: 'center' }}>
-            <button className="btn btn-primary" onClick={() => navigate('/servers')}>
+            <button className="btn btn-primary" onClick={() => { window.location.href = '/servers' }}>
               Browse Servers to Join
             </button>
           </div>
@@ -236,9 +263,9 @@ export default function Training() {
                 <div>
                   <h3 style={{ color: 'var(--color-accent-green)', marginBottom: '4px', fontSize: 'var(--font-size-md)' }}>Training Complete</h3>
                   <p style={{ fontSize: 'var(--font-size-xs)', color: 'var(--color-text-secondary)' }}>
-                    Final Accuracy: <strong>{(result.final_accuracy * 100).toFixed(2)}%</strong>
-                    {' • '}Loss: <strong>{result.final_loss?.toFixed(4)}</strong>
-                    {' • '}Rounds: <strong>{result.total_rounds}</strong>
+                    Status: <strong>{result.status || 'started'}</strong>
+                    {' • '}Hospitals: <strong>{result.participating_hospitals ?? '-'}</strong>
+                    {' • '}Rounds: <strong>{result.num_rounds ?? numRounds}</strong>
                   </p>
                 </div>
               </div>
